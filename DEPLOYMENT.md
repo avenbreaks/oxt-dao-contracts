@@ -88,22 +88,12 @@ The following contracts are using **DAOCore address as placeholder** and should 
 ```bash
 # Deploy main DAO contracts
 npx hardhat run scripts/deploy.cjs --network sepolia
-
-# Setup contract registry and roles
-npx hardhat run scripts/setup-latest.cjs --network sepolia
-
-# Deploy rewards system
-npx hardhat run scripts/deploy-rewards.cjs --network sepolia
-
-# Verify all contracts on Etherscan
-npx hardhat run scripts/verify-all-contracts.cjs --network sepolia
 ```
 
 ### Deployment Files
 
-- `deployment-sepolia-latest.json` - Main DAO contracts
-- `deployment-rewards-sepolia.json` - Rewards system contracts
-- `deployment-complete.json` - Complete deployment info
+- `deployment-latest.json` - Complete Core DAO contracts
+- `verification-latest.json` - Proxy Contract linking
 
 ---
 
@@ -112,10 +102,11 @@ npx hardhat run scripts/verify-all-contracts.cjs --network sepolia
 To verify all contracts on Etherscan:
 
 ```bash
-npx hardhat run scripts/verify-all-contracts.cjs --network sepolia
+npx hardhat run scripts/verify --network sepolia
 ```
 
 **Prerequisites:**
+
 - Add `ETHERSCAN_API_KEY` to your `.env` file
 - Get free API key from: https://etherscan.io/myapikey
 
@@ -126,6 +117,7 @@ npx hardhat run scripts/verify-all-contracts.cjs --network sepolia
 ### 1. Deploy ERC20 Tokens
 
 Deploy proper tokens for:
+
 - Staking token (for StakeManager)
 - Governance/Reward token (for GovernanceRewards)
 - Treasury token (for TreasuryManager)
@@ -198,7 +190,7 @@ await rewardPoolManager.createPool(
 
 ## 🛠️ Architecture
 
-```
+```bash
 DAOCore (Central Hub)
 ├── PassportNFT (Identity)
 ├── StakeManager (Staking)
@@ -228,7 +220,8 @@ MIT License - See LICENSE file for details
 ## 🤝 Support
 
 For issues or questions:
-1. Check the documentation
+
+1. Check the Mermaid diagrams
 2. Review contract code
 3. Open an issue on GitHub
 4. Contact the development team
