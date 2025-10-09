@@ -1,0 +1,41 @@
+{
+  "network": "sepolia",
+  "chainId": "11155111",
+  "deployer": "0x00000023DfCdE07675ac95bd09f5DBC2814fEb90",
+  "timestamp": "2025-10-09T01:40:02.897Z",
+  "deploymentDate": "2025-10-09",
+  "contracts": {
+    "core": {
+      "daoCore": "0x54C2d6fa1E956E6cdE38aD2B78d50Efd1E546409",
+      "passportNFT": "0x4E498D698876C5a46DE469bA0b63E0d5ab9b6288",
+      "subgraphConnector": "0x9349ac5C513Ec0450A371fa731B3174ec7129f5d",
+      "stakeManager": "0x9C3902FfCD0cA1dA0c061bc69b99F870B09c4E99",
+      "experienceSystem": "0x0A0Aa5c5aaf4c573A12fe48FD59637769B07068f",
+      "proposalManager": "0x5d94E9B6C9A103463E1bC51b070A64f815e21BDd",
+      "votingSystem": "0x3E074b47A589dD3A41966a8E48afDb0A8C17D9EB",
+      "treasuryManager": "0x976bB31D74F83cbAd7bFa9d2Cdb1C5e0D7A99B1e",
+      "governanceRewards": "0x1F241ADd0579e8fc63516c23360C34f8EEf92f88"
+    },
+    "rewards": {
+      "vestingManager": "0xA3D8a950b51C4fcA8d681ADd966af122c3061f61",
+      "rewardPoolManager": "0x25A9e8537c0D51810B68FA4f77F9DF8046e3C224",
+      "rewardDistributorV2": "0x95f29aA78272AcaC4F38B44344570C3b4C29A439"
+    }
+  },
+  "config": {
+    "IPFS_BASE_URI": "https://violet-random-thrush-499.mypinata.cloud/ipfs/bafybeiazre55pueut3u7hugyrapeaqe6ys5kwtjlbou46fuxik7yownsbu/",
+    "PASSPORT_NFT": {
+      "name": "OnchainID Passport",
+      "symbol": "NID"
+    },
+    "DATA_UPDATE_INTERVAL": 3600,
+    "MAX_DATA_AGE": 86400
+  },
+  "totalContracts": 12,
+  "placeholderTokens": {
+    "note": "Using DAOCore as placeholder - deploy proper tokens!",
+    "stakingToken": "0x54C2d6fa1E956E6cdE38aD2B78d50Efd1E546409",
+    "primaryToken": "0x54C2d6fa1E956E6cdE38aD2B78d50Efd1E546409",
+    "rewardToken": "0x54C2d6fa1E956E6cdE38aD2B78d50Efd1E546409"
+  }
+}

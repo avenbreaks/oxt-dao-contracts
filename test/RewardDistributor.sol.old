@@ -1,0 +1,1088 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/utils/ReentrancyGuardUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+interface ITreasuryManager {
+    function requestRewardPayment(address recipient, uint256 amount, string memory reason) external;
+    function getAvailableRewardBalance() external view returns (uint256);
+}
+
+interface IStakeManager {
+    function getTotalStake(address user) external view returns (uint256);
+    function isValidValidator(address validator) external view returns (bool);
+}
+
+interface IPassportNFT {
+    function getPassportTier(address user) external view returns (uint256);
+}
+
+contract RewardDistributor is 
+    Initializable,
+    AccessControlUpgradeable,
+    PausableUpgradeable,
+    ReentrancyGuardUpgradeable,
+    UUPSUpgradeable
+{
+    using SafeERC20 for IERC20;
+    
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    bytes32 public constant DISTRIBUTOR_ROLE = keccak256("DISTRIBUTOR_ROLE");
+    bytes32 public constant OPERATOR_ROLE = keccak256("OPERATOR_ROLE");
+    bytes32 public constant DAO_ROLE = keccak256("DAO_ROLE");
+    bytes32 public constant UPGRADER_ROLE = keccak256("UPGRADER_ROLE");
+    
+    // Reward types
+    enum RewardType {
+        VoteMining,       // 0 - Vote mining rewards
+        SeasonRewards,    // 1 - Season-end rewards
+        Airdrop,          // 2 - Airdrop distributions
+        Staking,          // 3 - Staking rewards
+        Referral,         // 4 - Referral rewards
+        Community,        // 5 - Community contributions
+        Development,      // 6 - Development bounties
+        Bug,              // 7 - Bug bounty rewards
+        Liquidity,        // 8 - Liquidity provision rewards
+        Special           // 9 - Special event rewards
+    }
+    
+    // Vesting types
+    enum VestingType {
+        None,             // 0 - No vesting, immediate
+        Linear,           // 1 - Linear vesting over time
+        Cliff,            // 2 - Cliff then linear
+        Milestone,        // 3 - Milestone-based vesting
+        Performance       // 4 - Performance-based vesting
+    }
+    
+    // Distribution status
+    enum DistributionStatus {
+        Pending,          // 0 - Created but not started
+        Active,           // 1 - Currently distributing
+        Paused,           // 2 - Temporarily paused
+        Completed,        // 3 - Fully completed
+        Cancelled,        // 4 - Cancelled
+        Failed            // 5 - Failed during execution
+    }
+    
+    // Structs
+    struct RewardDistribution {
+        uint256 distributionId;
+        string name;
+        string description;
+        RewardType rewardType;
+        address token;
+        uint256 totalAmount;
+        uint256 distributedAmount;
+        uint256 remainingAmount;
+        address[] recipients;
+        mapping(address => uint256) allocations;
+        mapping(address => uint256) claimed;
+        VestingType vestingType;
+        uint256 startTime;
+        uint256 endTime;
+        uint256 cliffDuration;
+        uint256 vestingDuration;
+        DistributionStatus status;
+        bool allowPartialClaim;
+        uint256 createdAt;
+        address creator;
+        bytes additionalData;
+    }
+    
+    struct VestingSchedule {
+        uint256 totalAmount;
+        uint256 claimedAmount;
+        uint256 startTime;
+        uint256 cliffTime;
+        uint256 endTime;
+        VestingType vestingType;
+        bool isActive;
+        uint256[] milestones;
+        uint256[] milestoneAmounts;
+        mapping(uint256 => bool) milestonesClaimed;
+    }
+    
+    struct BatchDistribution {
+        uint256 batchId;
+        string name;
+        RewardType rewardType;
+        address token;
+        address[] recipients;
+        uint256[] amounts;
+        bool processed;
+        uint256 totalAmount;
+        uint256 createdAt;
+        address creator;
+    }
+
+    struct CreateDistributionParams {
+        string name;
+        string description;
+        RewardType rewardType;
+        address token;
+        address[] recipients;
+        uint256[] amounts;
+        VestingType vestingType;
+        uint256 vestingDuration;
+        uint256 cliffDuration;
+    }
+    
+    struct RewardPool {
+        RewardType rewardType;
+        address token;
+        uint256 totalPool;
+        uint256 allocatedAmount;
+        uint256 distributedAmount;
+        uint256 remainingAmount;
+        bool isActive;
+        uint256 dailyLimit;
+        uint256 lastDayDistributed;
+        uint256 lastDayReset;
+        address manager;
+    }
+    
+    struct ClaimableRewards {
+        address user;
+        uint256 totalClaimable;
+        uint256 totalClaimed;
+        uint256 totalVesting;
+        mapping(uint256 => uint256) distributionClaimable; // distributionId => amount
+        mapping(uint256 => bool) distributionFullyClaimed;
+    }
+    
+    // State variables
+    ITreasuryManager public treasuryManager;
+    IStakeManager public stakeManager;
+    IPassportNFT public passportNFT;
+    
+    mapping(uint256 => RewardDistribution) public distributions;
+    mapping(address => mapping(uint256 => VestingSchedule)) public vestingSchedules; // user => distributionId => schedule
+    mapping(uint256 => BatchDistribution) public batchDistributions;
+    mapping(RewardType => RewardPool) public rewardPools;
+    mapping(address => ClaimableRewards) private claimableRewards;
+    mapping(address => uint256[]) public userDistributions; // user => distributionIds
+    mapping(address => mapping(address => uint256)) public userTokenRewards; // user => token => total
+    
+    uint256 public nextDistributionId;
+    uint256 public nextBatchId;
+    uint256 public totalDistributions;
+    uint256 public totalBatches;
+    uint256 public totalRewardsDistributed;
+    
+    // Gas optimization settings
+    uint256 public maxBatchSize;
+    uint256 public gasLimit;
+    
+    // Fee settings
+    uint256 public distributionFee; // In basis points
+    address public feeRecipient;
+    
+    // Events
+    event DistributionCreated(
+        uint256 indexed distributionId,
+        string name,
+        RewardType indexed rewardType,
+        address indexed token,
+        uint256 totalAmount,
+        uint256 recipientCount
+    );
+    event RewardsClaimed(
+        address indexed user,
+        uint256 indexed distributionId,
+        address indexed token,
+        uint256 amount,
+        uint256 timestamp
+    );
+    event BatchDistributionCreated(
+        uint256 indexed batchId,
+        RewardType indexed rewardType,
+        address indexed token,
+        uint256 totalAmount,
+        uint256 recipientCount
+    );
+    event BatchDistributionProcessed(uint256 indexed batchId, uint256 successCount, uint256 failureCount);
+    event VestingScheduleCreated(
+        address indexed user,
+        uint256 indexed distributionId,
+        uint256 totalAmount,
+        VestingType vestingType
+    );
+    event DistributionStatusChanged(
+        uint256 indexed distributionId,
+        DistributionStatus oldStatus,
+        DistributionStatus newStatus
+    );
+    event RewardPoolUpdated(RewardType indexed rewardType, uint256 totalPool, uint256 dailyLimit);
+    
+    // Custom errors
+    error DistributionNotFound(uint256 distributionId);
+    error DistributionNotActive(uint256 distributionId);
+    error InsufficientRewardPool(RewardType rewardType, uint256 requested, uint256 available);
+    error UserNotEligible(address user, uint256 distributionId);
+    error NothingToClaim(address user, uint256 distributionId);
+    error VestingNotStarted(address user, uint256 distributionId);
+    error CliffNotReached(address user, uint256 distributionId);
+    error InvalidBatchSize(uint256 size, uint256 maxSize);
+    error ArrayLengthMismatch();
+    error DistributionAlreadyCompleted(uint256 distributionId);
+    error InsufficientBalance(address token, uint256 required, uint256 available);
+    error DailyLimitExceeded(RewardType rewardType, uint256 amount, uint256 limit);
+    
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+    
+    function initialize(
+        address admin,
+        address _treasuryManager,
+        address _stakeManager,
+        address _passportNFT
+    ) public initializer {
+        __AccessControl_init();
+        __Pausable_init();
+        __ReentrancyGuard_init();
+        __UUPSUpgradeable_init();
+        
+        _grantRole(DEFAULT_ADMIN_ROLE, admin);
+        _grantRole(ADMIN_ROLE, admin);
+        _grantRole(DISTRIBUTOR_ROLE, admin);
+        _grantRole(UPGRADER_ROLE, admin);
+        
+        treasuryManager = ITreasuryManager(_treasuryManager);
+        stakeManager = IStakeManager(_stakeManager);
+        passportNFT = IPassportNFT(_passportNFT);
+        
+        nextDistributionId = 1;
+        nextBatchId = 1;
+        maxBatchSize = 200; // Maximum 200 recipients per batch
+        gasLimit = 5000000; // 5M gas limit
+        distributionFee = 0; // No fee initially
+        
+        _initializeRewardPools();
+    }
+    
+    /**
+     * @notice Initialize reward pools
+     */
+    function _initializeRewardPools() internal {
+        // Vote mining pool
+        rewardPools[RewardType.VoteMining] = RewardPool({
+            rewardType: RewardType.VoteMining,
+            token: address(0), // Will be set later
+            totalPool: 1000000 * 10**18,
+            allocatedAmount: 0,
+            distributedAmount: 0,
+            remainingAmount: 1000000 * 10**18,
+            isActive: true,
+            dailyLimit: 10000 * 10**18,
+            lastDayDistributed: 0,
+            lastDayReset: block.timestamp,
+            manager: msg.sender
+        });
+        
+        // Season rewards pool
+        rewardPools[RewardType.SeasonRewards] = RewardPool({
+            rewardType: RewardType.SeasonRewards,
+            token: address(0),
+            totalPool: 2000000 * 10**18,
+            allocatedAmount: 0,
+            distributedAmount: 0,
+            remainingAmount: 2000000 * 10**18,
+            isActive: true,
+            dailyLimit: 50000 * 10**18,
+            lastDayDistributed: 0,
+            lastDayReset: block.timestamp,
+            manager: msg.sender
+        });
+        
+        // Airdrop pool
+        rewardPools[RewardType.Airdrop] = RewardPool({
+            rewardType: RewardType.Airdrop,
+            token: address(0),
+            totalPool: 5000000 * 10**18,
+            allocatedAmount: 0,
+            distributedAmount: 0,
+            remainingAmount: 5000000 * 10**18,
+            isActive: true,
+            dailyLimit: 100000 * 10**18,
+            lastDayDistributed: 0,
+            lastDayReset: block.timestamp,
+            manager: msg.sender
+        });
+    }
+    
+    /**
+     * @notice Create new reward distribution
+     * @param name Distribution name
+     * @param description Distribution description
+     * @param rewardType Type of reward
+     * @param token Token address
+     * @param recipients Array of recipient addresses
+     * @param amounts Array of amounts for each recipient
+     * @param vestingType Type of vesting
+     * @param vestingDuration Duration of vesting in seconds
+     * @param cliffDuration Cliff duration in seconds
+     */
+    function createDistribution(
+        string memory name,
+        string memory description,
+        RewardType rewardType,
+        address token,
+        address[] memory recipients,
+        uint256[] memory amounts,
+        VestingType vestingType,
+        uint256 vestingDuration,
+        uint256 cliffDuration
+    ) external onlyRole(DISTRIBUTOR_ROLE) whenNotPaused nonReentrant returns (uint256) {
+        if (recipients.length != amounts.length) {
+            revert ArrayLengthMismatch();
+        }
+        
+        if (recipients.length > maxBatchSize) {
+            revert InvalidBatchSize(recipients.length, maxBatchSize);
+        }
+        
+        // Calculate total amount
+        uint256 totalAmount = 0;
+        for (uint256 i = 0; i < amounts.length; i++) {
+            totalAmount += amounts[i];
+        }
+        
+        // Check reward pool availability
+        RewardPool storage pool = rewardPools[rewardType];
+        if (pool.isActive && totalAmount > pool.remainingAmount) {
+            revert InsufficientRewardPool(rewardType, totalAmount, pool.remainingAmount);
+        }
+        
+        // Check daily limit
+        _checkDailyLimit(rewardType, totalAmount);
+        
+        uint256 distributionId = nextDistributionId++;
+        
+        // Create distribution
+        RewardDistribution storage distribution = distributions[distributionId];
+        distribution.distributionId = distributionId;
+        distribution.name = name;
+        distribution.description = description;
+        distribution.rewardType = rewardType;
+        distribution.token = token;
+        distribution.totalAmount = totalAmount;
+        distribution.distributedAmount = 0;
+        distribution.remainingAmount = totalAmount;
+        distribution.recipients = recipients;
+        distribution.vestingType = vestingType;
+        distribution.startTime = block.timestamp;
+        distribution.endTime = block.timestamp + vestingDuration;
+        distribution.cliffDuration = cliffDuration;
+        distribution.vestingDuration = vestingDuration;
+        distribution.status = DistributionStatus.Pending;
+        distribution.allowPartialClaim = true;
+        distribution.createdAt = block.timestamp;
+        distribution.creator = msg.sender;
+        
+        // Set allocations
+        for (uint256 i = 0; i < recipients.length; i++) {
+            distribution.allocations[recipients[i]] = amounts[i];
+            userDistributions[recipients[i]].push(distributionId);
+            
+            // Update claimable rewards
+            ClaimableRewards storage userRewards = claimableRewards[recipients[i]];
+            userRewards.user = recipients[i];
+            userRewards.totalVesting += amounts[i];
+            userRewards.distributionClaimable[distributionId] = amounts[i];
+            
+            // Create vesting schedule if needed
+            if (vestingType != VestingType.None) {
+                _createVestingSchedule(recipients[i], distributionId, amounts[i], vestingType, vestingDuration, cliffDuration);
+            }
+        }
+        
+        // Update pool
+        if (pool.isActive) {
+            pool.allocatedAmount += totalAmount;
+            pool.remainingAmount -= totalAmount;
+            _updateDailyLimit(rewardType, totalAmount);
+        }
+        
+        totalDistributions++;
+        
+        emit DistributionCreated(distributionId, name, rewardType, token, totalAmount, recipients.length);
+        
+        return distributionId;
+    }
+    
+    /**
+     * @notice Create vesting schedule for user
+     */
+    function _createVestingSchedule(
+        address user,
+        uint256 distributionId,
+        uint256 amount,
+        VestingType vestingType,
+        uint256 vestingDuration,
+        uint256 cliffDuration
+    ) internal {
+        VestingSchedule storage schedule = vestingSchedules[user][distributionId];
+        schedule.totalAmount = amount;
+        schedule.claimedAmount = 0;
+        schedule.startTime = block.timestamp;
+        schedule.cliffTime = block.timestamp + cliffDuration;
+        schedule.endTime = block.timestamp + vestingDuration;
+        schedule.vestingType = vestingType;
+        schedule.isActive = true;
+        
+        emit VestingScheduleCreated(user, distributionId, amount, vestingType);
+    }
+    
+    /**
+     * @notice Check daily limit for reward type
+     */
+    function _checkDailyLimit(RewardType rewardType, uint256 amount) internal view {
+        RewardPool storage pool = rewardPools[rewardType];
+        if (!pool.isActive) return;
+        
+        uint256 today = block.timestamp / 1 days;
+        uint256 poolToday = pool.lastDayReset / 1 days;
+        
+        uint256 todayDistributed = (today == poolToday) ? pool.lastDayDistributed : 0;
+        
+        if (todayDistributed + amount > pool.dailyLimit) {
+            revert DailyLimitExceeded(rewardType, amount, pool.dailyLimit - todayDistributed);
+        }
+    }
+    
+    /**
+     * @notice Update daily limit tracking
+     */
+    function _updateDailyLimit(RewardType rewardType, uint256 amount) internal {
+        RewardPool storage pool = rewardPools[rewardType];
+        if (!pool.isActive) return;
+        
+        uint256 today = block.timestamp / 1 days;
+        uint256 poolToday = pool.lastDayReset / 1 days;
+        
+        if (today > poolToday) {
+            pool.lastDayDistributed = amount;
+            pool.lastDayReset = block.timestamp;
+        } else {
+            pool.lastDayDistributed += amount;
+        }
+    }
+    
+    /**
+     * @notice Activate distribution
+     * @param distributionId Distribution ID to activate
+     */
+    function activateDistribution(uint256 distributionId) external onlyRole(DISTRIBUTOR_ROLE) {
+        RewardDistribution storage distribution = distributions[distributionId];
+        
+        if (distribution.distributionId == 0) {
+            revert DistributionNotFound(distributionId);
+        }
+        
+        if (distribution.status != DistributionStatus.Pending) {
+            revert DistributionNotActive(distributionId);
+        }
+        
+        distribution.status = DistributionStatus.Active;
+        distribution.startTime = block.timestamp;
+        
+        emit DistributionStatusChanged(distributionId, DistributionStatus.Pending, DistributionStatus.Active);
+    }
+    
+    /**
+     * @notice Claim rewards from distribution
+     * @param distributionId Distribution ID
+     */
+    function claimRewards(uint256 distributionId) external whenNotPaused nonReentrant {
+        RewardDistribution storage distribution = distributions[distributionId];
+        
+        if (distribution.distributionId == 0) {
+            revert DistributionNotFound(distributionId);
+        }
+        
+        if (distribution.status != DistributionStatus.Active) {
+            revert DistributionNotActive(distributionId);
+        }
+        
+        uint256 claimableAmount = _calculateClaimableAmount(msg.sender, distributionId);
+        
+        if (claimableAmount == 0) {
+            revert NothingToClaim(msg.sender, distributionId);
+        }
+        
+        // Update claimed amounts
+        distribution.claimed[msg.sender] += claimableAmount;
+        distribution.distributedAmount += claimableAmount;
+        distribution.remainingAmount -= claimableAmount;
+        
+        // Update vesting schedule if applicable
+        if (distribution.vestingType != VestingType.None) {
+            VestingSchedule storage schedule = vestingSchedules[msg.sender][distributionId];
+            schedule.claimedAmount += claimableAmount;
+        }
+        
+        // Update user claimable rewards
+        ClaimableRewards storage userRewards = claimableRewards[msg.sender];
+        userRewards.totalClaimed += claimableAmount;
+        userRewards.totalClaimable -= claimableAmount;
+        userTokenRewards[msg.sender][distribution.token] += claimableAmount;
+        
+        // Update reward pool
+        RewardPool storage pool = rewardPools[distribution.rewardType];
+        if (pool.isActive) {
+            pool.distributedAmount += claimableAmount;
+        }
+        
+        // Transfer tokens (through treasury for security)
+        if (address(treasuryManager) != address(0)) {
+            treasuryManager.requestRewardPayment(
+                msg.sender,
+                claimableAmount,
+                string(abi.encodePacked("Reward claim from distribution: ", distribution.name))
+            );
+        } else {
+            // Direct transfer if no treasury (fallback)
+            IERC20(distribution.token).safeTransfer(msg.sender, claimableAmount);
+        }
+        
+        totalRewardsDistributed += claimableAmount;
+        
+        // Check if distribution is completed
+        if (distribution.distributedAmount >= distribution.totalAmount) {
+            distribution.status = DistributionStatus.Completed;
+            emit DistributionStatusChanged(distributionId, DistributionStatus.Active, DistributionStatus.Completed);
+        }
+        
+        emit RewardsClaimed(msg.sender, distributionId, distribution.token, claimableAmount, block.timestamp);
+    }
+    
+    /**
+     * @notice Calculate claimable amount for user
+     */
+    function _calculateClaimableAmount(address user, uint256 distributionId) internal view returns (uint256) {
+        RewardDistribution storage distribution = distributions[distributionId];
+        uint256 totalAllocation = distribution.allocations[user];
+        
+        if (totalAllocation == 0) {
+            return 0;
+        }
+        
+        uint256 alreadyClaimed = distribution.claimed[user];
+        
+        if (distribution.vestingType == VestingType.None) {
+            // No vesting - can claim all at once
+            return totalAllocation - alreadyClaimed;
+        }
+        
+        VestingSchedule storage schedule = vestingSchedules[user][distributionId];
+        
+        if (!schedule.isActive) {
+            return 0;
+        }
+        
+        if (block.timestamp < schedule.startTime) {
+            return 0;
+        }
+        
+        // Check cliff
+        if (schedule.cliffTime > 0 && block.timestamp < schedule.cliffTime) {
+            return 0;
+        }
+        
+        uint256 vestedAmount = _calculateVestedAmount(schedule);
+        
+        if (vestedAmount <= alreadyClaimed) {
+            return 0;
+        }
+        
+        return vestedAmount - alreadyClaimed;
+    }
+    
+    /**
+     * @notice Calculate vested amount based on vesting type
+     */
+    function _calculateVestedAmount(VestingSchedule storage schedule) internal view returns (uint256) {
+        if (block.timestamp >= schedule.endTime) {
+            return schedule.totalAmount; // Fully vested
+        }
+        
+        if (schedule.vestingType == VestingType.Linear) {
+            uint256 vestingStartTime = schedule.cliffTime > 0 ? schedule.cliffTime : schedule.startTime;
+            uint256 timeElapsed = block.timestamp - vestingStartTime;
+            uint256 vestingPeriod = schedule.endTime - vestingStartTime;
+            
+            return (schedule.totalAmount * timeElapsed) / vestingPeriod;
+        }
+        
+        if (schedule.vestingType == VestingType.Cliff) {
+            if (block.timestamp >= schedule.cliffTime) {
+                return schedule.totalAmount; // All vested after cliff
+            }
+            return 0;
+        }
+        
+        if (schedule.vestingType == VestingType.Milestone) {
+            uint256 vestedAmount = 0;
+            for (uint256 i = 0; i < schedule.milestones.length; i++) {
+                if (block.timestamp >= schedule.milestones[i] && !schedule.milestonesClaimed[i]) {
+                    vestedAmount += schedule.milestoneAmounts[i];
+                }
+            }
+            return vestedAmount;
+        }
+        
+        return 0;
+    }
+    
+    /**
+     * @notice Create batch distribution
+     * @param name Batch name
+     * @param rewardType Type of reward
+     * @param token Token address
+     * @param recipients Array of recipients
+     * @param amounts Array of amounts
+     */
+    function createBatchDistribution(
+        string memory name,
+        RewardType rewardType,
+        address token,
+        address[] memory recipients,
+        uint256[] memory amounts
+    ) external onlyRole(DISTRIBUTOR_ROLE) whenNotPaused returns (uint256) {
+        if (recipients.length != amounts.length) {
+            revert ArrayLengthMismatch();
+        }
+        
+        if (recipients.length > maxBatchSize) {
+            revert InvalidBatchSize(recipients.length, maxBatchSize);
+        }
+        
+        uint256 totalAmount = 0;
+        for (uint256 i = 0; i < amounts.length; i++) {
+            totalAmount += amounts[i];
+        }
+        
+        uint256 batchId = nextBatchId++;
+        
+        BatchDistribution storage batch = batchDistributions[batchId];
+        batch.batchId = batchId;
+        batch.name = name;
+        batch.rewardType = rewardType;
+        batch.token = token;
+        batch.recipients = recipients;
+        batch.amounts = amounts;
+        batch.processed = false;
+        batch.totalAmount = totalAmount;
+        batch.createdAt = block.timestamp;
+        batch.creator = msg.sender;
+        
+        totalBatches++;
+        
+        emit BatchDistributionCreated(batchId, rewardType, token, totalAmount, recipients.length);
+        
+        return batchId;
+    }
+    
+    /**
+     * @notice Process batch distribution
+     * @param batchId Batch ID to process
+     */
+    function processBatchDistribution(uint256 batchId) external onlyRole(DISTRIBUTOR_ROLE) nonReentrant {
+        BatchDistribution storage batch = batchDistributions[batchId];
+        
+        require(batch.batchId != 0, "Batch not found");
+        require(!batch.processed, "Batch already processed");
+        
+        uint256 successCount = 0;
+        uint256 failureCount = 0;
+        
+        // Process each recipient
+        for (uint256 i = 0; i < batch.recipients.length; i++) {
+            address recipient = batch.recipients[i];
+            uint256 amount = batch.amounts[i];
+            
+            try this.processIndividualReward(recipient, batch.token, amount, batch.rewardType) {
+                successCount++;
+                userTokenRewards[recipient][batch.token] += amount;
+                totalRewardsDistributed += amount;
+            } catch {
+                failureCount++;
+            }
+        }
+        
+        batch.processed = true;
+        
+        emit BatchDistributionProcessed(batchId, successCount, failureCount);
+    }
+    
+    /**
+     * @notice Process individual reward (external for try-catch)
+     * @param recipient Recipient address
+     * @param token Token address
+     * @param amount Amount to transfer
+     * @param rewardType Type of reward
+     */
+    function processIndividualReward(
+        address recipient,
+        address token,
+        uint256 amount,
+        RewardType rewardType
+    ) external {
+        require(msg.sender == address(this), "Internal function only");
+        
+        if (address(treasuryManager) != address(0)) {
+            treasuryManager.requestRewardPayment(
+                recipient,
+                amount,
+                string(abi.encodePacked("Batch reward: ", _getRewardTypeName(rewardType)))
+            );
+        } else {
+            IERC20(token).safeTransfer(recipient, amount);
+        }
+    }
+    
+    /**
+     * @notice Get reward type name
+     */
+    function _getRewardTypeName(RewardType rewardType) internal pure returns (string memory) {
+        if (rewardType == RewardType.VoteMining) return "Vote Mining";
+        if (rewardType == RewardType.SeasonRewards) return "Season Rewards";
+        if (rewardType == RewardType.Airdrop) return "Airdrop";
+        if (rewardType == RewardType.Staking) return "Staking";
+        if (rewardType == RewardType.Referral) return "Referral";
+        if (rewardType == RewardType.Community) return "Community";
+        if (rewardType == RewardType.Development) return "Development";
+        if (rewardType == RewardType.Bug) return "Bug Bounty";
+        if (rewardType == RewardType.Liquidity) return "Liquidity";
+        return "Special";
+    }
+    
+    /**
+     * @notice Batch claim multiple distributions
+     * @param distributionIds Array of distribution IDs to claim
+     */
+    function batchClaimRewards(uint256[] memory distributionIds) external whenNotPaused nonReentrant {
+        for (uint256 i = 0; i < distributionIds.length; i++) {
+            uint256 claimableAmount = _calculateClaimableAmount(msg.sender, distributionIds[i]);
+            if (claimableAmount > 0) {
+                this.claimRewards(distributionIds[i]);
+            }
+        }
+    }
+    
+    /**
+     * @notice Get user's claimable rewards across all distributions
+     * @param user User address
+     */
+    function getUserClaimableRewards(address user) external view returns (
+        uint256 totalClaimable,
+        uint256[] memory distributionIds,
+        uint256[] memory claimableAmounts,
+        address[] memory tokens
+    ) {
+        uint256[] memory userDists = userDistributions[user];
+        uint256 claimableCount = 0;
+        
+        // Count claimable distributions
+        for (uint256 i = 0; i < userDists.length; i++) {
+            uint256 claimable = _calculateClaimableAmount(user, userDists[i]);
+            if (claimable > 0) {
+                claimableCount++;
+                totalClaimable += claimable;
+            }
+        }
+        
+        // Build result arrays
+        distributionIds = new uint256[](claimableCount);
+        claimableAmounts = new uint256[](claimableCount);
+        tokens = new address[](claimableCount);
+        
+        uint256 index = 0;
+        for (uint256 i = 0; i < userDists.length; i++) {
+            uint256 claimable = _calculateClaimableAmount(user, userDists[i]);
+            if (claimable > 0) {
+                distributionIds[index] = userDists[i];
+                claimableAmounts[index] = claimable;
+                tokens[index] = distributions[userDists[i]].token;
+                index++;
+            }
+        }
+    }
+    
+    /**
+     * @notice Get distribution details
+     */
+    function getDistributionDetails(uint256 distributionId) external view returns (
+        string memory name,
+        string memory description,
+        RewardType rewardType,
+        address token,
+        uint256 totalAmount,
+        uint256 distributedAmount,
+        uint256 remainingAmount,
+        DistributionStatus status,
+        uint256 recipientCount,
+        uint256 startTime,
+        uint256 endTime
+    ) {
+        RewardDistribution storage distribution = distributions[distributionId];
+        
+        return (
+            distribution.name,
+            distribution.description,
+            distribution.rewardType,
+            distribution.token,
+            distribution.totalAmount,
+            distribution.distributedAmount,
+            distribution.remainingAmount,
+            distribution.status,
+            distribution.recipients.length,
+            distribution.startTime,
+            distribution.endTime
+        );
+    }
+    
+    /**
+     * @notice Get user's vesting schedule
+     */
+    function getVestingSchedule(address user, uint256 distributionId) external view returns (
+        uint256 totalAmount,
+        uint256 claimedAmount,
+        uint256 vestedAmount,
+        uint256 claimableAmount,
+        uint256 startTime,
+        uint256 cliffTime,
+        uint256 endTime,
+        VestingType vestingType,
+        bool isActive
+    ) {
+        VestingSchedule storage schedule = vestingSchedules[user][distributionId];
+        
+        vestedAmount = _calculateVestedAmount(schedule);
+        claimableAmount = _calculateClaimableAmount(user, distributionId);
+        
+        return (
+            schedule.totalAmount,
+            schedule.claimedAmount,
+            vestedAmount,
+            claimableAmount,
+            schedule.startTime,
+            schedule.cliffTime,
+            schedule.endTime,
+            schedule.vestingType,
+            schedule.isActive
+        );
+    }
+    
+    /**
+     * @notice Get reward pool information
+     */
+    function getRewardPoolInfo(RewardType rewardType) external view returns (
+        uint256 totalPool,
+        uint256 allocatedAmount,
+        uint256 distributedAmount,
+        uint256 remainingAmount,
+        bool isActive,
+        uint256 dailyLimit,
+        uint256 todayDistributed
+    ) {
+        RewardPool storage pool = rewardPools[rewardType];
+        
+        uint256 today = block.timestamp / 1 days;
+        uint256 poolToday = pool.lastDayReset / 1 days;
+        todayDistributed = (today == poolToday) ? pool.lastDayDistributed : 0;
+        
+        return (
+            pool.totalPool,
+            pool.allocatedAmount,
+            pool.distributedAmount,
+            pool.remainingAmount,
+            pool.isActive,
+            pool.dailyLimit,
+            todayDistributed
+        );
+    }
+    
+    /**
+     * @notice Update reward pool (admin only)
+     */
+    function updateRewardPool(
+        RewardType rewardType,
+        address token,
+        uint256 totalPool,
+        uint256 dailyLimit,
+        bool isActive
+    ) external onlyRole(ADMIN_ROLE) {
+        RewardPool storage pool = rewardPools[rewardType];
+        
+        uint256 difference = 0;
+        if (totalPool > pool.totalPool) {
+            difference = totalPool - pool.totalPool;
+            pool.remainingAmount += difference;
+        } else if (totalPool < pool.totalPool) {
+            difference = pool.totalPool - totalPool;
+            if (difference > pool.remainingAmount) {
+                pool.remainingAmount = 0;
+            } else {
+                pool.remainingAmount -= difference;
+            }
+        }
+        
+        pool.token = token;
+        pool.totalPool = totalPool;
+        pool.dailyLimit = dailyLimit;
+        pool.isActive = isActive;
+        
+        emit RewardPoolUpdated(rewardType, totalPool, dailyLimit);
+    }
+    
+    /**
+     * @notice Pause distribution (admin only)
+     */
+    function pauseDistribution(uint256 distributionId) external onlyRole(ADMIN_ROLE) {
+        RewardDistribution storage distribution = distributions[distributionId];
+        require(distribution.status == DistributionStatus.Active, "Distribution not active");
+        
+        distribution.status = DistributionStatus.Paused;
+        emit DistributionStatusChanged(distributionId, DistributionStatus.Active, DistributionStatus.Paused);
+    }
+    
+    /**
+     * @notice Resume distribution (admin only)
+     */
+    function resumeDistribution(uint256 distributionId) external onlyRole(ADMIN_ROLE) {
+        RewardDistribution storage distribution = distributions[distributionId];
+        require(distribution.status == DistributionStatus.Paused, "Distribution not paused");
+        
+        distribution.status = DistributionStatus.Active;
+        emit DistributionStatusChanged(distributionId, DistributionStatus.Paused, DistributionStatus.Active);
+    }
+    
+    /**
+     * @notice Cancel distribution (admin only)
+     */
+    function cancelDistribution(uint256 distributionId) external onlyRole(ADMIN_ROLE) {
+        RewardDistribution storage distribution = distributions[distributionId];
+        require(
+            distribution.status == DistributionStatus.Pending || 
+            distribution.status == DistributionStatus.Paused,
+            "Cannot cancel active or completed distribution"
+        );
+        
+        DistributionStatus oldStatus = distribution.status;
+        distribution.status = DistributionStatus.Cancelled;
+        
+        // Return funds to pool
+        RewardPool storage pool = rewardPools[distribution.rewardType];
+        if (pool.isActive) {
+            pool.allocatedAmount -= distribution.remainingAmount;
+            pool.remainingAmount += distribution.remainingAmount;
+        }
+        
+        emit DistributionStatusChanged(distributionId, oldStatus, DistributionStatus.Cancelled);
+    }
+    
+    /**
+     * @notice Update batch size limit (admin only)
+     */
+    function updateMaxBatchSize(uint256 newMaxBatchSize) external onlyRole(ADMIN_ROLE) {
+        maxBatchSize = newMaxBatchSize;
+    }
+    
+    /**
+     * @notice Update gas limit (admin only)
+     */
+    function updateGasLimit(uint256 newGasLimit) external onlyRole(ADMIN_ROLE) {
+        gasLimit = newGasLimit;
+    }
+    
+    /**
+     * @notice Set distribution fee (admin only)
+     */
+    function setDistributionFee(uint256 feeInBasisPoints, address _feeRecipient) external onlyRole(ADMIN_ROLE) {
+        require(feeInBasisPoints <= 1000, "Fee too high"); // Max 10%
+        distributionFee = feeInBasisPoints;
+        feeRecipient = _feeRecipient;
+    }
+    
+    /**
+     * @notice Get contract statistics
+     */
+    function getContractStats() external view returns (
+        uint256 _totalDistributions,
+        uint256 _totalBatches,
+        uint256 _totalRewardsDistributed,
+        uint256 activeDistributions,
+        uint256 pendingDistributions
+    ) {
+        _totalDistributions = totalDistributions;
+        _totalBatches = totalBatches;
+        _totalRewardsDistributed = totalRewardsDistributed;
+        
+        // Count active and pending distributions
+        for (uint256 i = 1; i < nextDistributionId; i++) {
+            if (distributions[i].status == DistributionStatus.Active) {
+                activeDistributions++;
+            } else if (distributions[i].status == DistributionStatus.Pending) {
+                pendingDistributions++;
+            }
+        }
+    }
+    
+    /**
+     * @notice Emergency withdraw (admin only)
+     */
+    function emergencyWithdraw(
+        address token,
+        address to,
+        uint256 amount
+    ) external onlyRole(ADMIN_ROLE) {
+        IERC20(token).safeTransfer(to, amount);
+    }
+    
+    /**
+     * @notice Set treasury manager
+     */
+    function setTreasuryManager(address _treasuryManager) external onlyRole(ADMIN_ROLE) {
+        treasuryManager = ITreasuryManager(_treasuryManager);
+    }
+    
+    /**
+     * @notice Emergency pause (admin only)
+     */
+    function emergencyPause() external onlyRole(ADMIN_ROLE) {
+        _pause();
+    }
+    
+    /**
+     * @notice Emergency unpause (admin only)
+     */
+    function emergencyUnpause() external onlyRole(ADMIN_ROLE) {
+        _unpause();
+    }
+    
+    /**
+     * @notice Authorize upgrade
+     */
+    function _authorizeUpgrade(address newImplementation)
+        internal
+        override
+        onlyRole(UPGRADER_ROLE)
+    {}
+    
+    /**
+     * @notice Get version
+     */
+    function version() external pure returns (string memory) {
+        return "1.0.0";
+    }
+}

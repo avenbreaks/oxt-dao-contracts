@@ -1,0 +1,79 @@
+{
+  "network": "sepolia",
+  "chainId": "11155111",
+  "timestamp": "2025-10-09T02:05:55.054Z",
+  "implementations": {
+    "DAOCore": {
+      "proxy": "0x54C2d6fa1E956E6cdE38aD2B78d50Efd1E546409",
+      "implementation": "0x7cdCD4De14A238CE31b42400247fa852401A302F"
+    },
+    "PassportNFT": {
+      "proxy": "0x4E498D698876C5a46DE469bA0b63E0d5ab9b6288",
+      "implementation": "0x6F895942C4C6B557aBA977903e0efB341Bc7483A"
+    },
+    "SubgraphConnector": {
+      "proxy": "0x9349ac5C513Ec0450A371fa731B3174ec7129f5d",
+      "implementation": "0xe3F2DAD6b99Ef7D3741ae3C728f2e8e917F17A6D"
+    },
+    "StakeManager": {
+      "proxy": "0x9C3902FfCD0cA1dA0c061bc69b99F870B09c4E99",
+      "implementation": "0xBB8c564b7496c1C76Dc8164c2b717453B2dD8b6a"
+    },
+    "ExperienceSystem": {
+      "proxy": "0x0A0Aa5c5aaf4c573A12fe48FD59637769B07068f",
+      "implementation": "0x20169d9dF2CB24fcefd290C827b653109A894D8B"
+    },
+    "ProposalManager": {
+      "proxy": "0x5d94E9B6C9A103463E1bC51b070A64f815e21BDd",
+      "implementation": "0x4c7E8438e55993D64E59A056Dec6f218D761b839"
+    },
+    "VotingSystem": {
+      "proxy": "0x3E074b47A589dD3A41966a8E48afDb0A8C17D9EB",
+      "implementation": "0x6B2569ca4d570226144EB386890CEAaad6728ED1"
+    },
+    "GovernanceRewards": {
+      "proxy": "0x1F241ADd0579e8fc63516c23360C34f8EEf92f88",
+      "implementation": "0x0069629CCF42b42d00a087055771Fce01BeB8DB1"
+    },
+    "VestingManager": {
+      "proxy": "0xA3D8a950b51C4fcA8d681ADd966af122c3061f61",
+      "implementation": "0xEB522d1ddfaCB08D5C026984E2a577575D7C199c"
+    },
+    "RewardPoolManager": {
+      "proxy": "0x25A9e8537c0D51810B68FA4f77F9DF8046e3C224",
+      "implementation": "0xF43105D4dD313Ef992a97224713522B513441306"
+    },
+    "RewardDistributorV2": {
+      "proxy": "0x95f29aA78272AcaC4F38B44344570C3b4C29A439",
+      "implementation": "0xb25C6d259Bfd5700D8AE892E6A8d77a4Ac93899F"
+    }
+  },
+  "summary": {
+    "total": 12,
+    "verified": 11,
+    "alreadyVerified": 0,
+    "failed": 1
+  },
+  "results": {
+    "verified": [
+      "DAOCore",
+      "PassportNFT",
+      "SubgraphConnector",
+      "StakeManager",
+      "ExperienceSystem",
+      "ProposalManager",
+      "VotingSystem",
+      "GovernanceRewards",
+      "VestingManager",
+      "RewardPoolManager",
+      "RewardDistributorV2"
+    ],
+    "alreadyVerified": [],
+    "failed": [
+      {
+        "name": "TreasuryManager",
+        "error": "The Etherscan API responded with a failure status.\nThe verification may still succeed but should be checked manually.\nReason: Fail - Unable to verify. Compiled contract deployment bytecode does NOT match the transaction deployment bytecode."
+      }
+    ]
+  }
+}

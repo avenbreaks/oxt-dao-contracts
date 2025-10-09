@@ -1,3 +1,4 @@
+```mermaid
 sequenceDiagram
     participant U as 👤 User
     participant SC as 🔗 SubgraphConnector
@@ -108,3 +109,4 @@ sequenceDiagram
         SC->>ES: Sync network statistics
         SC->>DC: Validate data integrity
     end
+```
